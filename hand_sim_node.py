@@ -6,6 +6,7 @@ from pathlib import Path
 import mujoco
 import numpy as np
 import rclpy
+from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from std_msgs.msg import String, Float64
 from ament_index_python.packages import get_package_share_directory
@@ -33,7 +34,7 @@ class HandSimNode(Node):
         self.model = mujoco.MjModel.from_xml_path(model_path)
         self.data = mujoco.MjData(self.model)
         self.user_power = 0.45
-        self.context = "egg"
+        self.object_context = "egg"
         self.grip_target = 0.0
         self.last_contact = 0.0
         self.last_slip_risk = 0.0
@@ -75,7 +76,10 @@ class HandSimNode(Node):
         if context not in CONTEXT_LIMITS:
             self.get_logger().warning("Context must be egg, cup, box, or ball.")
             return
-        self.context = context
+        self.object_context = context
+        # Reopen and close again gently, so a previous object's grip is not carried over.
+        self.grip_target = 0.0
+        self.last_contact = 0.0
         self.decision = f"context={context}, force ceiling={CONTEXT_LIMITS[context]} N"
 
     def _contact_metrics(self):
@@ -95,29 +99,34 @@ class HandSimNode(Node):
         return normal_total, tangent_total, ratio
 
     def step(self):
-        # A gentle closing command scaled by user input and object-specific safety cap.
+        # Move the grip gradually towards the request, never pushing past the force cap.
         max_close = 0.04
-        force_cap = CONTEXT_LIMITS[self.context]
+        ramp = 0.0001  # max change in finger position per control step (m)
+        force_cap = CONTEXT_LIMITS[self.object_context]
         requested = self.user_power * max_close
-        # Context changes the controller's allowable closure; the simple proxy avoids
-        # excessive command when an object is fragile. Contact force remains measured.
-        self.grip_target = min(max_close, requested * min(1.0, force_cap / 6.0 + 0.25))
-        self.data.ctrl[0] = self.grip_target
-        self.data.ctrl[1] = self.grip_target
-        mujoco.mj_step(self.model, self.data)
+        desired = min(max_close, requested * min(1.0, force_cap / 6.0 + 0.25))
+        limited = self.last_contact > force_cap
+        if limited:
+            self.grip_target = max(0.0, min(desired, self.grip_target - ramp))
+        elif desired < self.grip_target:
+            self.grip_target = desired
+        elif self.last_contact < 0.95 * force_cap:
+            self.grip_target = min(desired, self.grip_target + ramp)
+        self.data.ctrl[:] = self.grip_target
+        # The timer period is 5 physics timesteps, so advance 5 to run in real time.
+        mujoco.mj_step(self.model, self.data, nstep=5)
 
         normal, tangent, ratio = self._contact_metrics()
+        self.last_contact = normal
         slip_risk = 1.0 if (normal > 0.05 and ratio > SLIP_RATIO_THRESHOLD) else 0.0
         # Shared assistance: increment closure slightly if risk appears, bounded by context.
         if slip_risk and self.user_power < 0.95 and force_cap > 2.0:
             self.user_power = min(0.95, self.user_power + 0.002)
-            self.decision = f"slip-risk proxy high; assist increased command, context={self.context}"
-        elif self.context == "egg" and normal > force_cap:
-            self.grip_target = max(0.0, self.grip_target - 0.002)
-            self.data.ctrl[:] = self.grip_target
-            self.decision = "fragile-object force limit exceeded; opening slightly"
+            self.decision = f"slip-risk proxy high; assist increased command, context={self.object_context}"
+        elif limited:
+            self.decision = f"force limit reached; opening slightly, context={self.object_context}"
         else:
-            self.decision = f"shared control active; context={self.context}"
+            self.decision = f"shared control active; context={self.object_context}"
 
         for pub, value in ((self.contact_pub, normal), (self.slip_pub, slip_risk)):
             msg = Float64()
@@ -127,12 +136,12 @@ class HandSimNode(Node):
         decision_msg.data = self.decision
         self.decision_pub.publish(decision_msg)
         state = String()
-        state.data = (f"context={self.context}; user_power={self.user_power:.3f}; "
+        state.data = (f"context={self.object_context}; user_power={self.user_power:.3f}; "
                       f"grip_target={self.grip_target:.4f}; contact_N={normal:.4f}; "
                       f"tangent_N={tangent:.4f}; slip_ratio={ratio:.3f}")
         self.state_pub.publish(state)
         elapsed = time.monotonic() - self.start_time
-        self.writer.writerow([f"{elapsed:.3f}", self.context, f"{self.user_power:.3f}",
+        self.writer.writerow([f"{elapsed:.3f}", self.object_context, f"{self.user_power:.3f}",
                               f"{self.grip_target:.4f}", f"{normal:.5f}",
                               f"{tangent:.5f}", f"{ratio:.4f}", int(slip_risk),
                               self.decision])
@@ -153,7 +162,7 @@ def main(args=None):
     node = HandSimNode()
     try:
         rclpy.spin(node)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
         node.destroy_node()
